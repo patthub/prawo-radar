@@ -125,7 +125,7 @@ def refresh_if_stale():
     try:
         with prawo.closing(prawo.connect()) as db:
             fresh = db.execute("SELECT count(*) FROM runs WHERE last_ok>?", (cutoff,)).fetchone()[0]
-        known = db.execute("SELECT count(*) FROM runs").fetchone()[0]
+            known = db.execute("SELECT count(*) FROM runs").fetchone()[0]
         if not known or fresh < known:
             prawo.sync()
     except Exception as e:

@@ -4,18 +4,22 @@ Uruchom `uv run prawo.py`, żeby zaktualizować bazę, albo `uv run prawo.py Sej
 """
 import csv
 import html
+import http.client
 import io
 import json
+import logging
 import os
 import re
 import sqlite3
 import ssl
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -41,6 +45,8 @@ FEEDS = {
 GUIDELINE_HUBS = ["regulatory-framework-ai", "data-act"]
 GUIDELINE_PAGES = re.compile(r"/en/(?:library|faqs|consultations)/[\w-]*(?:guid|frequently|navigating|template|code-practice)[\w-]*")
 COURT_PHRASES = ['"sztucznej inteligencji"', '"2024/1689"', '"2023/2854"']
+EU_TITLES = ["artificial intelligence", "AI Act", "Data Act"]  # dokumenty UE szukane po tytule, także te bez cytowania aktu
+ARCHIVE_FROM = "2024-01-01"  # jak daleko wstecz przeglądać komunikaty UODO i ministerstwa
 SEJM_TERM = 10  # ponytail: zmień po wyborach, API nie wskazuje wprost bieżącej kadencji w tych adresach
 PL_TITLES = ["sztucznej inteligencji", "zarządzaniu danymi", "dostępu do danych", "dostępie do danych"]
 
@@ -69,12 +75,42 @@ TLS.load_verify_locations(Path(__file__).with_name("certum.pem"))  # brakujące 
 
 def get(url, timeout=60, **headers):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", **headers})
-    with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
-        return r.read()
+    for last in (False, True):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if last or e.code not in (429, 503):
+                raise
+            wait = e.headers.get("Retry-After") or ""
+            time.sleep(min(int(wait) if wait.isdigit() else 10, 60))  # serwer prosi o przerwę
+        except http.client.IncompleteRead:  # urwane pobieranie dużego pliku
+            if last:
+                raise
 
 
 def get_json(url):
     return json.loads(get(url))
+
+
+def fetch_all(fetch, items):
+    """Pobiera po 4 naraz i oddaje pary (element, wynik). Pojedyncze błędy pomija, następna aktualizacja spróbuje znowu."""
+    def attempt(item):
+        try:
+            return fetch(item)
+        except Exception as e:
+            return e
+
+    items, failed = list(items), 0
+    with ThreadPoolExecutor(4) as pool:
+        for item, result in zip(items, pool.map(attempt, items)):
+            if isinstance(result, Exception):
+                failed += 1
+                print(f"pominięto {item}: {type(result).__name__}: {result}", file=sys.stderr)
+            else:
+                yield item, result
+    if failed > 5 and failed == len(items):
+        raise ValueError(f"nie udało się pobrać żadnego z {failed} dokumentów")
 
 
 def sparql(query):
@@ -169,8 +205,34 @@ def parse_pl(text):
                 last = n
         if found:
             ends = [m.start() for m in found[1:]] + [len(text)]
-            return [(f"{name} {m[1]}{m[2]}", "", text[m.end():e].strip()) for m, e in zip(found, ends)]
+            units = [(f"{name} {m[1]}{m[2]}", "", text[m.end():e].strip()) for m, e in zip(found, ends)]
+            ref, title, last = units[-1]
+            body, sep, annex = last.partition("\nZałącznik")
+            if len(annex) > 5000:  # np. Polityka AI jest załącznikiem do krótkiej uchwały
+                units[-1] = (ref, title, body)
+                units += [(r, "załącznik", t) for r, _, t in chunks(sep.strip() + annex)]
+            return units
     return chunks(text)
+
+
+def eu_units(parts):
+    """Jednostki dokumentu UE z jednego lub kilku plików (akt i załączniki), bez gubienia treści spoza artykułów."""
+    texts, units = [], []
+    for data in parts:
+        try:
+            texts.append(el_text(ET.fromstring(data)))
+        except ET.ParseError:  # starszy HTML
+            texts.append(strip_tags(data.decode("utf-8", "replace")))
+        else:
+            units = parse_eu(data) if len(parts) == 1 else []
+    text = re.sub(r"(?m)^\S+\.(?:docx|xml)\n", "", "\n".join(texts))  # nazwy plików źródłowych
+    if sum(len(t) for _, _, t in units) < 0.6 * len(text):
+        return chunks(text)
+    seen = {line for _, title, t in units for line in (title, *t.split("\n"))}
+    rest = "\n".join(l for l in text.split("\n") if l not in seen and not re.match(r"\(\s?\*?\d+\s?\) ", l))  # bez przypisów
+    if len(rest) > 1500:
+        units += [(ref, "pozostała treść, m.in. załączniki i tabele", t) for ref, _, t in chunks(rest)]
+    return units
 
 
 def chunks(text, size=2500):
@@ -189,7 +251,14 @@ def chunks(text, size=2500):
 def pdf_text(data):
     from pypdf import PdfReader
 
+    logging.getLogger("pypdf").setLevel(logging.ERROR)  # ostrzega o każdym nietypowym foncie
+
     return "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(data)).pages)
+
+
+def page_text(markup, end="</main>"):
+    """Treść strony od nagłówka h1 do znacznika `end`."""
+    return strip_tags(markup[markup.index("<h1"):].split(end, 1)[0])
 
 
 def celex_status(celex, title=""):
@@ -220,6 +289,7 @@ CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, unit INTEGER, head TEX
 CREATE INDEX IF NOT EXISTS chunks_unit ON chunks(unit);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(head, body);
 CREATE TABLE IF NOT EXISTS events(day TEXT, doc TEXT, what TEXT);
+CREATE TABLE IF NOT EXISTS skipped(url TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS runs(source TEXT PRIMARY KEY, last_ok TEXT, error TEXT);
 """
 
@@ -245,8 +315,9 @@ def save_doc(db, baseline, id, source, status, title, url, day, state="", name="
         (id, source, status, name, title, url, day, state, notes, summary),
     )
     if old is None:
-        # przy pierwszym pobraniu źródła "nowość" ma datę dokumentu, nie dzisiejszą
-        db.execute("INSERT INTO events VALUES(?,?,?)", (day if baseline else today(), id, "nowy dokument"))
+        # przy pierwszym pobraniu źródła i przy starych dokumentach "nowość" ma datę dokumentu, nie dzisiejszą
+        old_news = day and day < (date.today() - timedelta(days=60)).isoformat()
+        db.execute("INSERT INTO events VALUES(?,?,?)", (day if baseline or old_news else today(), id, "nowy dokument"))
     elif old["state"] != state:
         db.execute("INSERT INTO events VALUES(?,?,?)", (today(), id, f"zmiana: {old['state'] or '—'} → {state or '—'}"))
 
@@ -256,6 +327,7 @@ def save_units(db, doc, version, units):
     old = {r["ref"]: r["text"] for r in db.execute("SELECT ref, text FROM units WHERE doc=? AND current=1", (doc,))}
     new = {ref: text for ref, _, text in units}
     if old == new:
+        db.execute("UPDATE units SET version=? WHERE doc=? AND current=1", (version, doc))
         return
     if list(old) == ["opis"]:
         old = {}  # opis zastępujemy pełnym tekstem, to nie jest zmiana treści
@@ -265,15 +337,20 @@ def save_units(db, doc, version, units):
     db.execute(f"DELETE FROM fts WHERE rowid IN ({stale})", (doc,))
     db.execute(f"DELETE FROM chunks WHERE id IN ({stale})", (doc,))
     db.execute("UPDATE units SET current=0 WHERE doc=?", (doc,))
-    d = db.execute("SELECT name, title FROM docs WHERE id=?", (doc,)).fetchone()
+    d = db.execute("SELECT name, title, source, status FROM docs WHERE id=?", (doc,)).fetchone()
+    # Dokument UE, który tylko cytuje któryś z aktów (np. ocena skutków na 900 tys. znaków), przeszukujemy
+    # wyłącznie we fragmentach na temat. Całość jest w `units` i czyta ją `pobierz_artykul`.
+    only_topic = d["source"] == "EUR-Lex" and d["status"] in ("dokument UE", "projekt UE") and not TOPIC.search(d["title"])
     name = d["name"] or d["title"][:200]
-    for ref, title, text in units:
+    for n, (ref, title, text) in enumerate(units):
         rowid = db.execute(
             "INSERT INTO units(doc, version, current, ref, title, text) VALUES(?,?,1,?,?,?)",
             (doc, version, ref, title, text),
         ).lastrowid
         # indeksujemy fragmenty, bo ranking bm25 zaniża długie artykuły (np. definicje)
-        for _, _, part in chunks(text, 900):
+        for i, (_, _, part) in enumerate(chunks(text, 900)):
+            if only_topic and (n or i) and not TOPIC.search(part):
+                continue
             head = f"{name}, {ref} {title}".strip()
             chunk = db.execute("INSERT INTO chunks(unit, head, text) VALUES(?,?,?)", (rowid, head, part)).lastrowid
             db.execute("INSERT INTO fts(rowid, head, body) VALUES(?,?,?)", (chunk, fold(f"{name} {title}"), fold(part)))
@@ -284,6 +361,11 @@ def save_units(db, doc, version, units):
 
 def has_text(db, doc):
     return db.execute("SELECT 1 FROM units WHERE doc=? AND current=1 AND ref!='opis'", (doc,)).fetchone() is not None
+
+
+def is_skipped(db, url):
+    """Strona już sprawdzona i nie na temat."""
+    return db.execute("SELECT 1 FROM skipped WHERE url=?", (url,)).fetchone() is not None
 
 
 # --- Źródła ----------------------------------------------------------------
@@ -358,22 +440,50 @@ def sync_eur_lex(db, baseline):
             "OPTIONAL { ?e cdm:expression_belongs_to_work ?w ; cdm:expression_uses_language lang:POL ; cdm:expression_title ?pl } }"
         ):
             cited.setdefault(r["c"], {**r, "acts": set()})["acts"].add(name)
+    for phrase in EU_TITLES:
+        for r in sparql(
+            "SELECT DISTINCT ?c ?d ?pl ?en WHERE { ?f cdm:expression_title ?en ; cdm:expression_belongs_to_work ?w ; "
+            f"cdm:expression_uses_language lang:ENG . ?en bif:contains '\"{phrase}\"' . "
+            "?w cdm:work_date_document ?d ; cdm:resource_legal_id_celex ?c . "
+            "OPTIONAL { ?e cdm:expression_belongs_to_work ?w ; cdm:expression_uses_language lang:POL ; cdm:expression_title ?pl } }"
+        ):
+            if not re.search("(?i)open competition", r["en"]):  # konkursy na urzędników
+                cited.setdefault(r["c"], {**r, "acts": set()})
+    todo = []
     for celex, r in cited.items():
-        if celex in EU_ACTS or celex.startswith("0"):  # 0… to konsolidacje innych aktów
+        if celex in EU_ACTS or celex[0] in "07":  # 0… to konsolidacje innych aktów, 7… wdrożenia krajowe
             continue
         title = r.get("pl") or r.get("en") or f"(bez tytułu) {celex}"
         save_doc(db, baseline, celex, "EUR-Lex", celex_status(celex, title), title,
                  f"https://eur-lex.europa.eu/legal-content/PL/TXT/?uri=CELEX:{celex}", r["d"],
-                 notes="Dotyczy lub cytuje: " + ", ".join(sorted(r["acts"])))
-        if TOPIC.search(title) and not has_text(db, celex):
-            for lang in ("pol", "eng"):
-                try:
-                    data = eu_text(celex, lang)
-                    units = parse_eu(data) or chunks(el_text(ET.fromstring(data)))
-                    save_units(db, celex, f"tekst pierwotny ({lang})", units)
-                    break
-                except (urllib.error.HTTPError, ET.ParseError, ValueError):
-                    continue  # część dokumentów nie ma XHTML: zostaje tytuł i link
+                 notes="Dotyczy lub cytuje: " + ", ".join(sorted(r["acts"])) if r["acts"] else "")
+        if not has_text(db, celex):
+            todo.append(celex)
+    db.commit()
+    files = eu_files(todo)  # dokumentów bez pliku tekstowego tu nie ma: zostaje tytuł i link
+    for celex, parts in fetch_all(lambda c: [get(url, timeout=120) for url in files[c][1]], files):
+        save_units(db, celex, f"tekst pierwotny ({files[celex][0]})", eu_units(parts))
+        db.commit()
+
+
+def eu_files(celexes):
+    """{celex: (język, [adresy części])}, po polsku, a gdy nie ma, po angielsku."""
+    found = {}
+    for i in range(0, len(celexes), 30):
+        values = " ".join(f'"{c}"^^xsd:string' for c in celexes[i:i + 30])
+        for r in sparql(
+            f"SELECT DISTINCT ?c ?l ?t ?i WHERE {{ VALUES ?c {{ {values} }} ?w cdm:resource_legal_id_celex ?c . "
+            "?e cdm:expression_belongs_to_work ?w ; cdm:expression_uses_language ?l . "
+            "?m cdm:manifestation_manifests_expression ?e ; cdm:manifestation_type ?t . ?i cdm:item_belongs_to_manifestation ?m . "
+            "FILTER(?l IN (lang:POL, lang:ENG) && str(?t) IN ('xhtml', 'html')) }"
+        ):
+            rank = (r["l"][-3:] != "POL", r["t"] != "xhtml")
+            found.setdefault(r["c"], {}).setdefault(rank, set()).add(r["i"])
+    out = {}
+    for celex, options in found.items():
+        best = min(options)
+        out[celex] = ("eng" if best[0] else "pol", sorted(options[best], key=lambda u: (len(u), u)))
+    return out
 
 
 def sync_pl_act(db, eli, baseline):
@@ -392,7 +502,7 @@ def sync_pl_act(db, eli, baseline):
              f"https://isap.sejm.gov.pl/isap.nsf/DocDetails.xsp?id={act['address']}",
              act.get("promulgation") or act.get("announcementDate") or "", act.get("status", ""),
              PL_ACTS.get(eli, ""), " ".join(n for n in notes if n))
-    if status == "prawo PL" and act.get("textPDF"):
+    if act.get("textPDF"):
         path = f"/text/U/{unified['fileName']}" if unified else "/text.pdf"
         version = "tekst ujednolicony" if unified else "tekst ogłoszony"
         save_units(db, eli, version, parse_pl(pdf_text(get(SEJM + "eli/acts/" + eli + path))))
@@ -428,9 +538,33 @@ def sync_sejm(db, baseline):
         state = stages[-1]["stageName"] if stages else ""
         if full.get("ELI"):
             state += f" ({full['ELI']})"
-        save_doc(db, baseline, f"druk {SEJM_TERM}/{p['number']}", "Sejm", "projekt PL", p["title"],
+        id = f"druk {SEJM_TERM}/{p['number']}"
+        save_doc(db, baseline, id, "Sejm", "projekt PL", p["title"],
                  f"https://www.sejm.gov.pl/Sejm{SEJM_TERM}.nsf/PrzebiegProc.xsp?nr={p['number']}",
                  (full.get("processStartDate") or "")[:10], state, summary=p.get("description") or "")
+        sync_print(db, id, p["number"])
+
+
+def sync_print(db, id, number):
+    """Druk sejmowy z uzasadnieniem oraz opinie do niego; pobiera ponownie, gdy przybędzie załączników."""
+    base = SEJM + f"sejm/term{SEJM_TERM}/prints/"
+    info = get_json(base + number)
+    files = {f"{number}/{f}": "druk" for f in info.get("attachments", []) if f.endswith(".pdf")}
+    for extra in info.get("additionalPrints", []):
+        files.update({f"{extra['number']}/{f}": extra["title"] for f in extra.get("attachments", []) if f.endswith(".pdf")})
+    version = lambda n: f"druk i załączniki ({n}/{len(files)})"  # niepełny zestaw pobierzemy znowu
+    if db.execute("SELECT 1 FROM units WHERE doc=? AND current=1 AND version=?", (id, version(len(files)))).fetchone():
+        return
+    units, fetched = [], 0
+    for path, data in fetch_all(lambda f: get(base + f, timeout=120), files):
+        fetched += 1
+        text = clean(pdf_text(data))
+        if len(text) < 200:
+            print(f"pominięto {path}: PDF nie ma warstwy tekstowej", file=sys.stderr)
+            continue
+        units += [(f"część {len(units) + i}", files[path], t) for i, (_, _, t) in enumerate(chunks(text), 1)]
+    if units:
+        save_units(db, id, version(fetched), units)
 
 
 def sync_feed(db, source, url, baseline):
@@ -448,6 +582,9 @@ def sync_feed(db, source, url, baseline):
         except (TypeError, ValueError):
             day = today()
         save_doc(db, baseline, link, source, "komunikat", title, link, day, summary=summary[:3000])
+        if not has_text(db, link):
+            for _, markup in fetch_all(lambda u: get(u).decode(), [link]):
+                save_units(db, link, "komunikat", chunks(page_text(markup, "</main>" if source == "Komisja Europejska" else "</article>")))
 
 
 def sync_guidelines(db, baseline):
@@ -463,7 +600,7 @@ def sync_guidelines(db, baseline):
         raise ValueError("na stronach Komisji nie ma odnośników do wytycznych")
     for page in sorted(pages):
         url = root + page
-        if db.execute("SELECT 1 FROM docs WHERE id=?", (url,)).fetchone():
+        if has_text(db, url):
             continue
         markup = get(url).decode()
         title = strip_tags(re.search(r"(?s)<h1[^>]*>(.*?)</h1>", markup)[1]).replace("\n", " ")
@@ -471,8 +608,57 @@ def sync_guidelines(db, baseline):
         day = datetime.strptime(day[1], "%d %B %Y").date().isoformat() if day else today()
         body = re.search(r'(?s)<div class="ecl">(.*?)<h2>Downloads</h2>', markup) or re.search(r'(?s)<div class="ecl">(.*?)</main>', markup)
         save_doc(db, baseline, url, "Komisja Europejska", "wytyczne UE", title, url, day,
-                 notes="Baza ma opis ze strony. Pełny tekst PDF pobierz ze strony i zapisz w folderze `wytyczne`.",
+                 notes="Baza ma treść strony, bez załączników. Pełny tekst PDF pobierz ze strony i zapisz w folderze `wytyczne`.",
                  summary=re.sub(r"\s+", " ", strip_tags(body[1]))[:3000] if body else "")
+        save_units(db, url, "treść strony", chunks(page_text(markup)))
+        db.commit()  # limit zapytań w połowie listy nie cofnie zapisanych stron
+
+
+def sync_dpa(db, baseline):
+    """Wytyczne, opinie i raporty EROD oraz EIOD z działu o sztucznej inteligencji (pełne teksty PDF)."""
+    edpb, edps = "https://www.edpb.europa.eu", "https://www.edps.europa.eu"
+    lists = {
+        "EROD": (edpb + "/documents_en?topic%5B552%7C12%5D=552%7C12&page=", r'href="(/documents/[^"?]+_en)"'),
+        "EIOD": (edps + "/our-work/search-publications/subjects/artificial-intelligence_en?page=",
+                 r'<h2>\s*<a href="(/(?!press-publications/publications/newsletters)[^"]+)" rel="bookmark"'),
+    }
+    for source, (listing, pattern) in lists.items():
+        urls = []
+        for n in range(20):
+            page = get(listing + str(n)).decode()
+            new = [u for u in re.findall(pattern, page[page.index("<main"):]) if u not in urls]
+            if not new:
+                break
+            urls += new
+        if not urls:
+            raise ValueError(f"zmienił się układ listy dokumentów {source}")
+        root = edpb if source == "EROD" else edps
+        todo = [root + u for u in dict.fromkeys(urls) if not has_text(db, root + u) and not is_skipped(db, root + u)]
+        for url, (title, day, text) in fetch_all(dpa_document, todo):
+            if len(text) < 500 or not on_topic(title, text):  # krótkie to same odsyłacze
+                db.execute("INSERT OR IGNORE INTO skipped VALUES(?)", (url,))
+                continue
+            guidance = re.search(r"guideline|guidance|recommendation|opinion|orientations", url)
+            save_doc(db, baseline, url, source, "wytyczne UE" if guidance else "dokument UE", title, url, day)
+            save_units(db, url, "pełny tekst", chunks(text))
+
+
+def dpa_document(url):
+    """(tytuł, data, tekst) publikacji EROD lub EIOD: z PDF, a gdy go nie ma, ze strony."""
+    markup = get(url).decode()
+    body = markup[markup.index("<h1"):markup.index("</main>")]
+    title = strip_tags(body.split("</h1>")[0]).replace("\n", " ")
+    day = re.search(r'<time datetime="(\d{4}-\d\d-\d\d)', body) or re.search(r"/(\d{4}-\d\d-\d\d)", url)
+    if day:
+        day = day[1]
+    else:
+        d = re.search(r'(?s)class="day">\s*(\d+)\s*<.*?class="month">\s*(\w{3})\w*\s*<.*?class="year">\s*(\d{4})', body)
+        day = datetime.strptime(f"{d[1]} {d[2].title()} {d[3]}", "%d %b %Y").date().isoformat() if d else ""
+    article = body.split("</article>")[0] if "edps." in url else body.split("Related documents")[0]
+    files = list(dict.fromkeys(re.findall(r'href="([^"]*/system/files/[^"]+\.pdf)"', article)))
+    files = [f for f in files if re.search(r"_en\W|_en_", f)] or files[:1]
+    text = "\n".join(pdf_text(get(urllib.parse.urljoin(url, f), timeout=120)) for f in files)
+    return title, day, clean(text) if len(text) > 500 else strip_tags(article)
 
 
 def sync_files(db, baseline):
@@ -516,34 +702,62 @@ def sync_uodo(db, baseline):
                        r'.*?<span>(\d\d\.\d\d\.\d{4})</span>', listing)
     if not items:
         raise ValueError("zmienił się układ listy aktualności")
-    recent = (date.today() - timedelta(days=14)).isoformat()
-    for url, title, day in items:
-        title, day = strip_tags(title).replace("\n", " "), pl_date(day)
-        if has_text(db, url) or not (TOPIC.search(title) or day >= recent):
-            continue
-        page = get(url).decode()
+    todo = {url: (strip_tags(title).replace("\n", " "), pl_date(day)) for url, title, day in items}
+    todo = {u: v for u, v in todo.items() if v[1] >= ARCHIVE_FROM and not has_text(db, u) and not is_skipped(db, u)}
+    for url, page in fetch_all(lambda u: get(u).decode(), todo):
+        title, day = todo[url]
         body = strip_tags(page[page.index('class="article__text'):].split(">", 1)[1]).split("\nMetadane\n")[0]
         if on_topic(title, body):
             save_doc(db, baseline, url, "UODO", "komunikat", title, url, day)
             save_units(db, url, "komunikat", chunks(body))
+        elif day < (date.today() - timedelta(days=14)).isoformat():  # świeże wpisy bywają uzupełniane
+            db.execute("INSERT OR IGNORE INTO skipped VALUES(?)", (url,))
+
+
+def sync_uodo_decisions(db, baseline):
+    """Decyzje Prezesa UODO, w których treści jest mowa o sztucznej inteligencji."""
+    root = "https://orzeczenia.uodo.gov.pl"
+    page = get(root + "/search?" + urllib.parse.urlencode({"q": "sztucznej inteligencji"})).decode()
+    ids = dict.fromkeys(re.findall(r'href="/document/([^"/]+)/content', page))
+    if not ids and "itemsCount" not in page:
+        raise ValueError("zmienił się układ wyszukiwarki orzeczeń UODO")
+    todo = [u for u in (f"{root}/document/{id}/content" for id in ids) if not has_text(db, u) and not is_skipped(db, u)]
+    for url, page in fetch_all(lambda u: get(u, timeout=120).decode(), todo):
+        text = strip_tags(page[page.index('class="nlex-document'):].split(">", 1)[1].split('<div class="footer-content')[0])
+        if not TOPIC.search(text):
+            db.execute("INSERT OR IGNORE INTO skipped VALUES(?)", (url,))
+            continue
+        number = strip_tags(re.search(r"<title>(.*?) •", page)[1])
+        day = re.search(r"Warszawa,\s+(?:dnia\s+)?(\d+)\s+(\w+)\s+(\d{4})", strip_tags(page))
+        day = f"{day[3]}-{MONTHS.index(fold(day[2])[:3]) + 1:02}-{int(day[1]):02}" if day else url.split(":")[-2] + "-01-01"
+        save_doc(db, baseline, url, "UODO", "orzecznictwo PL", f"Decyzja Prezesa UODO {number}", url, day)
+        save_units(db, url, "decyzja", chunks(text))
+
+
+MONTHS = "sty lut mar kwi maj cze lip sie wrz paz lis gru".split()
 
 
 def sync_ministry(db, baseline):
-    root, found = "https://www.gov.pl", 0
-    for n in range(1, 11 if baseline else 4):
-        page = get(f"{root}/web/cyfryzacja/wiadomosci?page={n}&size=10").decode()
+    root, todo, found = "https://www.gov.pl", {}, 0
+    # archiwum przeglądamy raz: potem w bazie są już wpisy z jego początku
+    oldest = db.execute("SELECT min(date) FROM docs WHERE source='Ministerstwo Cyfryzacji'").fetchone()[0]
+    deep = not oldest or oldest[:4] > ARCHIVE_FROM[:4]
+    listing = lambda n: get(f"{root}/web/cyfryzacja/wiadomosci?page={n}&size=10").decode()
+    for _, page in fetch_all(listing, range(1, 201 if deep else 4)):
         for day, link, title, intro in re.findall(
                 r'(?s)<span class="date">\s*([\d.]+)\s*</span>.*?<div class="title">\s*<a href="([^"]+)">(.*?)</a>'
                 r'\s*</div>\s*<div class="intro">(.*?)</div>', page):
             found += 1
-            title, url = strip_tags(title), root + link
-            if has_text(db, url) or not on_topic(title, strip_tags(intro)) and not TOPIC.search(strip_tags(intro)):
-                continue
-            save_doc(db, baseline, url, "Ministerstwo Cyfryzacji", "komunikat", title, url, pl_date(day))
-            article = re.search(r'(?s)<div class="editor-content">(.*?)</article>', get(url).decode())
-            save_units(db, url, "komunikat", chunks(strip_tags(article[1] if article else intro)))
+            title, day, intro, url = strip_tags(title), pl_date(day), strip_tags(intro), root + link
+            if day >= ARCHIVE_FROM and not has_text(db, url) and TOPIC.search(f"{title}\n{intro}"):
+                todo[url] = title, day, intro
     if not found:
         raise ValueError("zmienił się układ listy wiadomości")
+    for url, page in fetch_all(lambda u: get(u).decode(), todo):
+        title, day, intro = todo[url]
+        article = re.search(r'(?s)<div class="editor-content">(.*?)</article>', page)
+        save_doc(db, baseline, url, "Ministerstwo Cyfryzacji", "komunikat", title, url, day)
+        save_units(db, url, "komunikat", chunks(strip_tags(article[1]) if article else intro))
 
 
 def sync_courts(db, baseline):
@@ -575,8 +789,12 @@ def index(db, baseline):
     for d in db.execute("SELECT * FROM docs WHERE id NOT IN (SELECT doc FROM units)").fetchall():
         save_units(db, d["id"], "tytuł i opis", [("opis", "", f"{d['title']}\n{d['summary']}".strip())])
     db.commit()  # liczenie wektorów trwa, nie trzymamy w tym czasie blokady zapisu
-    rows = db.execute("SELECT id, head, text FROM chunks WHERE vec IS NULL ORDER BY length(text)").fetchall()
+    # najpierw akty bazowe i dokumenty na temat, żeby przy pierwszym uruchomieniu szybko dało się szukać
+    rows = db.execute("SELECT c.id, c.head, c.text FROM chunks c JOIN units u ON u.id=c.unit JOIN docs d ON d.id=u.doc "
+                      "WHERE c.vec IS NULL ORDER BY d.name='', d.source='EUR-Lex', length(c.text)").fetchall()
     for i in range(0, len(rows), 256):
+        if i % 5120 == 0 and len(rows) > 5120:
+            print(f"       indeksowanie: {i}/{len(rows)}", file=sys.stderr)
         batch = rows[i:i + 256]
         vectors = embed([f"passage: {r['head']}\n{r['text']}" for r in batch])
         with db:
@@ -589,6 +807,7 @@ def sync(only=()):
     for name, url in FEEDS.items():
         jobs[name] = lambda db, baseline, n=name, u=url: sync_feed(db, n, u, baseline)
     jobs |= {"Wytyczne KE": sync_guidelines, "Pliki": sync_files, "Rząd": sync_government, "UODO": sync_uodo,
+             "Decyzje UODO": sync_uodo_decisions, "Dokumenty EROD i EIOD": sync_dpa,
              "Ministerstwo Cyfryzacji": sync_ministry, "Orzeczenia": sync_courts, "Indeks": index}
     errors = {}
     with closing(connect()) as db:

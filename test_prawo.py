@@ -33,6 +33,30 @@ def test_parsers():
     assert prawo.celex_status("32026Y03795") == "dokument UE"
 
 
+def test_full_texts():
+    """Treść spoza artykułów nie ginie, a dokument tylko cytujący akt jest przeszukiwany we fragmentach na temat."""
+    table = "<p>" + "Tabela poza artykułami. " * 80 + "</p>"
+    doc = EU.replace("pierwszy", "pierwszy " + "treść " * 600).replace("</body>", table + "</body>").encode()
+    units = prawo.eu_units([doc])
+    assert [u[0] for u in units] == ["motyw 1", "art. 6", "część 1"] and "Tabela" in units[2][2]
+    assert "Tabela" in prawo.eu_units([EU.encode(), doc])[-1][2]  # kilka plików: całość w częściach
+    resolution = "§ 1. Ustanawia się politykę.\n§ 2. Wchodzi w życie.\nZałącznik\n" + "Treść polityki.\n" * 500
+    assert [u[0] for u in prawo.parse_pl(resolution)][:3] == ["§ 1", "§ 2", "część 1"]
+    assert list(prawo.fetch_all(lambda x: 1 / x, [0, 1])) == [(1, 1.0)]
+    with tempfile.TemporaryDirectory() as tmp, prawo.closing(prawo.connect(Path(tmp) / "t.db")) as db:
+        parts = [("część 1", "", "Wstęp."), ("część 2", "", "Rybołówstwo."), ("część 3", "", "Wpływ AI na połowy.")]
+        for id, title, found in (("A", "Ocena skutków: rybołówstwo", ["część 1", "część 3"]),
+                                 ("B", "Sztuczna inteligencja", ["część 1", "część 2", "część 3"])):
+            prawo.save_doc(db, False, id, "EUR-Lex", "dokument UE", title, "u", "2020-01-01")
+            prawo.save_units(db, id, "v", parts)
+            assert db.execute("SELECT count(*) FROM units WHERE doc=?", (id,)).fetchone()[0] == 3
+            refs = db.execute("SELECT u.ref FROM chunks c JOIN units u ON u.id=c.unit WHERE u.doc=? ORDER BY c.id", (id,))
+            assert [r[0] for r in refs] == found
+        # stary dokument znaleziony dzisiaj nie jest nowością z dzisiaj
+        assert {r[0] for r in db.execute("SELECT day FROM events")} == {"2020-01-01"}
+    assert server.collapse([("art. 1", "T"), ("część 1", ""), ("część 2", "")]) == ["art. 1 T", "część 1–2"]
+
+
 def test_topic():
     for t in ("Guidelines on AI systems", "Rozporządzenie o sztucznej inteligencji", "L’IA et le RGPD"):
         assert prawo.TOPIC.search(t), t
@@ -53,7 +77,8 @@ def test_changes():
         doc(True, "v1")
         v1 = [(f"art. {i}", "", f"treść {i}") for i in range(1, 11)]
         prawo.save_units(db, "X", "v1", v1)
-        prawo.save_units(db, "X", "v1", v1)  # bez zmian: bez zdarzenia
+        prawo.save_units(db, "X", "v1b", v1)  # bez zmian: nowa wersja, ale bez zdarzenia
+        assert {r[0] for r in db.execute("SELECT version FROM units")} == {"v1b"}
         doc(False, "v2")
         prawo.save_units(db, "X", "v2", v1[:9] + [("art. 10", "", "nowelizacja")])
         events = [tuple(r) for r in db.execute("SELECT day, what FROM events")]

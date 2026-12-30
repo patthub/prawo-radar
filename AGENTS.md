@@ -13,8 +13,8 @@ commands from README.md instead.
    ```bash
    git clone https://github.com/patthub/prawo-radar.git && cd prawo-radar
    ```
-3. Build the database. Tell the user first: the first run takes about 5 minutes and downloads about 0.5 GB.
-   Use a timeout of at least 10 minutes or run it in the background.
+3. Build the database. Tell the user first: the first run takes about 40 minutes, uses about 4 CPU cores and
+   downloads about 0.5 GB. Run it in the background. If it is interrupted, run it again: it continues where it stopped.
    ```bash
    uv run prawo.py
    ```

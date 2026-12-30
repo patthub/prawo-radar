@@ -66,6 +66,22 @@ def test_changes():
             pass
 
 
+def test_refresh():
+    """Serwer odświeża bazę pustą lub starą, a świeżej nie rusza."""
+    db_path, sync, calls = prawo.DB, prawo.sync, []
+    with tempfile.TemporaryDirectory() as tmp:
+        prawo.DB, prawo.sync = Path(tmp) / "t.db", lambda: calls.append(1)
+        try:
+            for last_ok, expected in ((None, 1), ("2020-01-01T00:00:00+00:00", 2), ("2999-01-01T00:00:00+00:00", 2)):
+                with prawo.closing(prawo.connect()) as db, db:
+                    if last_ok:
+                        db.execute("INSERT OR REPLACE INTO runs VALUES('x', ?, NULL)", (last_ok,))
+                server.refresh_if_stale()
+                assert len(calls) == expected, last_ok
+        finally:
+            prawo.DB, prawo.sync = db_path, sync
+
+
 AI, DATA, PL_AI = "32024R1689", "32023R2854", "DU/2026/1003"
 QUESTIONS = [
     (AI, "jakie systemy AI są systemami wysokiego ryzyka", "art. 6|załącznik III"),

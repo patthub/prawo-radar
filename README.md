@@ -14,7 +14,15 @@ Przykładowe pytania:
 - Czy program do rekrutacji jest systemem wysokiego ryzyka?
 - Na jakim etapie jest polska ustawa wdrażająca Data Act?
 
-## Instalacja
+## Instalacja przez asystenta AI
+
+Jeśli używasz Claude Code, Codexa, Gemini CLI lub innego agenta z dostępem do terminala, wklej mu:
+
+> Zainstaluj i podłącz prawo-radar według instrukcji: https://raw.githubusercontent.com/patthub/prawo-radar/main/AGENTS.md
+
+Zwykły czat bez dostępu do terminala nie zrobi tego sam, ale poprowadzi Cię krok po kroku.
+
+## Instalacja ręczna
 
 Potrzebujesz [uv](https://docs.astral.sh/uv/getting-started/installation/) (sam pobierze Pythona) i ok. 1 GB miejsca.
 
@@ -44,7 +52,8 @@ claude mcp add --scope user prawo-radar -- uv run --directory "$PWD" server.py
 
 ### Claude Desktop
 
-Settings → Developer → Edit Config otwiera plik `claude_desktop_config.json`. Dodaj:
+Zamknij aplikację i uruchom w folderze projektu `uv run podlacz.py claude-desktop`. Skrypt zachowa inne ustawienia
+i zrobi kopię pliku. Możesz też zrobić to ręcznie: Settings → Developer → Edit Config otwiera plik `claude_desktop_config.json`. Dodaj:
 
 ```json
 {

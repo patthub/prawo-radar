@@ -1,7 +1,9 @@
 """Testy: `uv run test_prawo.py`. Część offline działa zawsze, test trafności wymaga pobranej bazy."""
+import json
 import tempfile
 from pathlib import Path
 
+import podlacz
 import prawo
 import server
 
@@ -64,6 +66,25 @@ def test_changes():
             raise SystemExit("ucięty tekst nadpisał bazę")
         except ValueError:
             pass
+
+
+def test_connect():
+    """Dopisanie serwera zachowuje resztę konfiguracji i nie rusza błędnego pliku."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "nowy" / "c.json"
+        assert podlacz.add_server(path, {"command": "uv"}) is None  # nowy plik: nie ma czego kopiować
+        old = {"mcpServers": {"inny": {"command": "x"}}, "motyw": "ciemny"}
+        path.write_text(json.dumps(old), encoding="utf-8")
+        backup = podlacz.add_server(path, {"command": "uv"})
+        assert json.loads(backup.read_text(encoding="utf-8")) == old
+        new = json.loads(path.read_text(encoding="utf-8"))
+        assert new["mcpServers"].pop("prawo-radar") == {"command": "uv"} and new == old
+        path.write_text("{błąd", encoding="utf-8")
+        try:
+            podlacz.add_server(path, {"command": "uv"})
+            raise SystemExit("nadpisano błędny plik")
+        except json.JSONDecodeError:
+            assert path.read_text(encoding="utf-8") == "{błąd"
 
 
 def test_refresh():

@@ -1,4 +1,5 @@
 """Serwer MCP (stdio) nad bazą z prawo.py."""
+import itertools
 import re
 import sys
 import threading
@@ -67,6 +68,18 @@ def normalize_ref(ref):
     return f"art. {number.lower()}"
 
 
+def collapse(refs):
+    """Spis treści; ciąg części o tym samym tytule zwija do 'część 1–360'."""
+    out = []
+    for title, group in itertools.groupby(refs, key=lambda r: r[1] if r[0].startswith("część") else r):
+        group = [ref for ref, _ in group]
+        if len(group) > 1:
+            out.append(f"{group[0]}–{group[-1].split()[-1]} {title}".strip())
+        else:
+            out.append(f"{group[0]} {title if isinstance(title, str) else title[1]}".strip())
+    return out
+
+
 @mcp.tool()
 def pobierz_artykul(akt: str, oznaczenie: str = "") -> str:
     """Zwraca pełny, aktualny tekst przepisu.
@@ -84,7 +97,7 @@ def pobierz_artykul(akt: str, oznaczenie: str = "") -> str:
         head = describe(doc)
         if not oznaczenie:
             refs = db.execute("SELECT ref, title FROM units WHERE doc=? AND current=1 AND ref NOT LIKE 'motyw%' ORDER BY id", (doc["id"],))
-            toc = "\n".join(f"{r['ref']} {r['title']}".strip() for r in refs)
+            toc = "\n".join(collapse([(r["ref"], r["title"]) for r in refs]))
             return f"{head}\n\n{toc or 'Baza ma tylko metadane, bez pełnego tekstu.'}" + footer(db)
         ref = normalize_ref(oznaczenie)
         unit = db.execute("SELECT * FROM units WHERE doc=? AND current=1 AND ref=?", (doc["id"], ref)).fetchone()

@@ -24,7 +24,7 @@ Zwykły czat bez dostępu do terminala nie zrobi tego sam, ale poprowadzi Cię k
 
 ## Instalacja ręczna
 
-Potrzebujesz [uv](https://docs.astral.sh/uv/getting-started/installation/) (sam pobierze Pythona) i ok. 1 GB miejsca.
+Potrzebujesz [uv](https://docs.astral.sh/uv/getting-started/installation/) (sam pobierze Pythona) i ok. 1,5 GB miejsca.
 
 ```bash
 git clone https://github.com/patthub/prawo-radar.git
@@ -32,8 +32,9 @@ cd prawo-radar
 uv run prawo.py
 ```
 
-Ostatnie polecenie buduje bazę. Za pierwszym razem trwa to ok. 5 minut i pobiera model językowy (ok. 0,5 GB),
-potem ok. 1 minuty.
+Ostatnie polecenie buduje bazę i pobiera model językowy (ok. 0,5 GB). Za pierwszym razem trwa to ok. 40 minut, głównie
+przez indeksowanie ok. 50 tys. fragmentów. Możesz je przerwać i wznowić tym samym poleceniem. Najważniejsze akty są
+indeksowane najpierw, więc pytać można wcześniej. Kolejne aktualizacje trwają ok. 2 minut.
 
 ## Podłączenie do modeli
 
@@ -129,18 +130,19 @@ narzędzi. Wybrane źródła odświeżysz przez np. `uv run prawo.py Sejm UODO`.
 
 ## Źródła
 
-- **Cellar (Urząd Publikacji UE):** teksty skonsolidowane oraz dokumenty, które cytują AI Act lub Data Act albo mają je w tytule
-- **API Sejmu:** ustawy, akty wykonawcze, procesy legislacyjne
+- **Cellar (Urząd Publikacji UE):** teksty skonsolidowane oraz pełne teksty dokumentów, które cytują AI Act lub Data Act albo mają w tytule sztuczną inteligencję lub Data Act
+- **API Sejmu:** ustawy, akty wykonawcze, uchwały, procesy legislacyjne, druki z uzasadnieniami
 - **Wykaz prac legislacyjnych rządu (CSV z gov.pl):** projekty przed skierowaniem do Sejmu
-- **Komisja Europejska:** strony z wytycznymi i RSS; **EROD, EIOD, CNIL:** RSS
-- **UODO i Ministerstwo Cyfryzacji:** aktualności
+- **Komisja Europejska:** strony z wytycznymi, FAQ i RSS; **CNIL:** RSS
+- **EROD i EIOD:** wytyczne, opinie i raporty z działu o sztucznej inteligencji, RSS
+- **UODO:** aktualności i decyzje Prezesa; **Ministerstwo Cyfryzacji:** aktualności (oba od 2024 r.)
 - **SAOS:** orzeczenia sądów powszechnych i KIO
 
 Kolejne akty i kanały dopisuje się na początku `prawo.py`.
 
 ## Wytyczne w PDF
 
-`robots.txt` Komisji zabrania automatom pobierania plików PDF, więc baza ma tylko opisy tych stron. Pełny tekst dodasz sam:
+`robots.txt` Komisji zabrania automatom pobierania plików PDF, więc baza ma tylko treść tych stron. Pełny tekst dodasz sam:
 pobierz polską wersję ze strony, zapisz w folderze `wytyczne` pod czytelną nazwą i uruchom `uv run prawo.py Pliki`.
 Najważniejsze:
 
@@ -154,7 +156,9 @@ Wytyczne do art. 50 AI Act i o danych z pojazdów pobierają się same z Cellar.
 
 - Brakuje orzeczeń NSA i WSA: ich serwis zabrania automatom wyszukiwania. SAOS ma orzeczenia SN tylko do 2016 r.
 - RCL blokuje automaty. Zastępuje go wykaz prac rządu, ale bez tekstów projektów i uwag z konsultacji.
-- Wiele dokumentów UE ma tylko tytuł i link. Pełny tekst mają te, które w tytule dotyczą AI lub danych.
+- Dokumenty UE, które tylko cytują AI Act lub Data Act (np. oceny skutków innych ustaw), mają w bazie pełny tekst, ale
+  `szukaj` przegląda wyłącznie ich fragmenty na temat. Całość czyta `pobierz_artykul`.
+- Opinie do druków sejmowych to zwykle skany bez warstwy tekstowej, więc ich nie ma. Druki i uzasadnienia są.
 - Temat rozpoznają słowa kluczowe, więc wśród nowości trafiają się wpisy poboczne.
 - Polskie ustawy pochodzą z PDF, więc przypisy z dołu strony mogą wpaść w treść artykułu.
 - To narzędzie do wyszukiwania źródeł, nie porada prawna.
